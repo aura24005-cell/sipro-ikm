@@ -1,1250 +1,1378 @@
-import math
-import hashlib
-import hmac
-import secrets
-from datetime import date
-
-import pandas as pd
-import plotly.express as px
-import psycopg2
-from psycopg2.extras import RealDictCursor
-from psycopg2 import IntegrityError
 import streamlit as st
+from supabase import create_client
+import uuid
+import pandas as pd
+import math
 
+# ==========================================
+# KONFIGURASI WEBSITE
+# ==========================================
 
-APP_NAME = "SI-PRO IKM"
-APP_SUBTITLE = "Sistem Pendukung Keputusan Produksi"
-
-
-# =========================================================
-# KONFIGURASI HALAMAN
-# =========================================================
 st.set_page_config(
-    page_title=APP_NAME,
+    page_title="SI-PRO IKM",
     page_icon="🌿",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed"
 )
 
-try:
-    DATABASE_URL = st.secrets["DATABASE_URL"]
-except Exception:
-    DATABASE_URL = ""
+# ==========================================
+# KONEKSI SUPABASE
+# ==========================================
 
-if not DATABASE_URL:
-    st.error(
-        "DATABASE_URL belum dikonfigurasi. Tambahkan connection string "
-        "Supabase pada Settings > Secrets di Streamlit Community Cloud."
+@st.cache_resource
+def init_supabase():
+    return create_client(
+        st.secrets["supabase"]["url"],
+        st.secrets["supabase"]["key"]
     )
-    st.stop()
 
+supabase = init_supabase()
 
-# =========================================================
-# DATABASE POSTGRESQL (SUPABASE)
-# =========================================================
-class DatabaseConnection:
-    """Wrapper koneksi PostgreSQL dengan cursor berbentuk dictionary."""
+# ==========================================
+# SESSION STATE
+# ==========================================
 
-    def __init__(self):
-        self.connection = psycopg2.connect(
-            DATABASE_URL,
-            sslmode="require",
-            connect_timeout=15,
-        )
+if "user" not in st.session_state:
+    st.session_state.user = None
 
-    def __enter__(self):
-        return self
+if "page" not in st.session_state:
+    st.session_state.page = "beranda"
 
-    def __exit__(self, exc_type, exc_value, traceback):
-        try:
-            if exc_type is None:
-                self.connection.commit()
-            else:
-                self.connection.rollback()
-        finally:
-            self.connection.close()
+# ==========================================
+# DESAIN WEBSITE
+# ==========================================
 
-    def execute(self, query, params=None):
-        cursor = self.connection.cursor(cursor_factory=RealDictCursor)
-        cursor.execute(query, params or ())
-        return cursor
-
-
-def get_connection():
-    return DatabaseConnection()
-
-
-def init_db():
-    """
-    Membuat tabel dan memigrasikan skema satu-menu versi lama ke multi-menu.
-    Data lama dipertahankan dan dimasukkan ke menu 'Menu Utama (data lama)'.
-    Proses ini idempotent sehingga aman dijalankan setiap aplikasi dimulai.
-    """
-    with get_connection() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id BIGSERIAL PRIMARY KEY,
-                username TEXT NOT NULL,
-                password_hash TEXT NOT NULL,
-                owner_name TEXT NOT NULL,
-                business_name TEXT NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx
-            ON users (LOWER(username))
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS menus (
-                id BIGSERIAL PRIMARY KEY,
-                user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                nama_menu TEXT NOT NULL,
-                harga_jual_default DOUBLE PRECISION NOT NULL DEFAULT 0,
-                biaya_produksi_default DOUBLE PRECISION NOT NULL DEFAULT 0,
-                aktif BOOLEAN NOT NULL DEFAULT TRUE,
-                dibuat_pada TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS menus_user_name_lower_idx
-            ON menus (user_id, LOWER(nama_menu))
-        """)
-
-        # Tabel lama tetap digunakan agar riwayat lama tidak hilang.
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS data_harian (
-                id BIGSERIAL PRIMARY KEY,
-                user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                tanggal DATE NOT NULL,
-                produksi INTEGER NOT NULL DEFAULT 0,
-                penjualan INTEGER NOT NULL DEFAULT 0,
-                sisa_ayam INTEGER NOT NULL DEFAULT 0,
-                harga_jual DOUBLE PRECISION NOT NULL DEFAULT 0,
-                biaya_produksi DOUBLE PRECISION NOT NULL DEFAULT 0,
-                dibuat_pada TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
-        # Tambahkan relasi menu ke tabel data lama.
-        conn.execute("""
-            ALTER TABLE data_harian
-            ADD COLUMN IF NOT EXISTS menu_id BIGINT
-        """)
-
-        # Hapus batasan lama: satu catatan per akun per tanggal.
-        conn.execute("""
-            ALTER TABLE data_harian
-            DROP CONSTRAINT IF EXISTS data_harian_user_id_tanggal_key
-        """)
-
-        # Backfill data lama ke menu khusus per akun.
-        conn.execute("""
-            INSERT INTO menus (user_id, nama_menu, harga_jual_default,
-                               biaya_produksi_default, aktif)
-            SELECT DISTINCT d.user_id, 'Menu Utama (data lama)', 0, 0, TRUE
-            FROM data_harian d
-            WHERE d.menu_id IS NULL
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM menus m
-                  WHERE m.user_id = d.user_id
-                    AND LOWER(m.nama_menu) = LOWER('Menu Utama (data lama)')
-              )
-        """)
-        conn.execute("""
-            UPDATE data_harian d
-            SET menu_id = m.id
-            FROM menus m
-            WHERE d.menu_id IS NULL
-              AND m.user_id = d.user_id
-              AND LOWER(m.nama_menu) = LOWER('Menu Utama (data lama)')
-        """)
-
-        # Pastikan setiap baris baru harus terkait ke sebuah menu.
-        conn.execute("""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint
-                    WHERE conname = 'data_harian_menu_id_fkey'
-                ) THEN
-                    ALTER TABLE data_harian
-                    ADD CONSTRAINT data_harian_menu_id_fkey
-                    FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE RESTRICT;
-                END IF;
-            END $$;
-        """)
-        conn.execute("""
-            DO $$
-            BEGIN
-                IF EXISTS (
-                    SELECT 1 FROM data_harian WHERE menu_id IS NULL
-                ) THEN
-                    RAISE EXCEPTION 'Migrasi menu gagal: masih ada data tanpa menu_id.';
-                END IF;
-            END $$;
-        """)
-        conn.execute("""
-            ALTER TABLE data_harian
-            ALTER COLUMN menu_id SET NOT NULL
-        """)
-        conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS data_harian_user_menu_tanggal_idx
-            ON data_harian (user_id, menu_id, tanggal)
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS data_harian_user_tanggal_idx
-            ON data_harian (user_id, tanggal)
-        """)
-
-
-# =========================================================
-# KEAMANAN AKUN
-# =========================================================
-def hash_password(password, salt=None):
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000
-    ).hex()
-    return f"{salt}${digest}"
-
-
-def verify_password(password, stored_hash):
-    try:
-        salt, expected_digest = stored_hash.split("$", 1)
-        actual_digest = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000
-        ).hex()
-        return hmac.compare_digest(actual_digest, expected_digest)
-    except (ValueError, AttributeError):
-        return False
-
-
-def create_user(username, password, owner_name, business_name):
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO users (username, password_hash, owner_name, business_name)
-            VALUES (%s, %s, %s, %s)
-            """,
-            (
-                username.strip(),
-                hash_password(password),
-                owner_name.strip(),
-                business_name.strip(),
-            ),
-        )
-
-
-def authenticate_user(username, password):
-    with get_connection() as conn:
-        user = conn.execute(
-            "SELECT * FROM users WHERE LOWER(username) = LOWER(%s)",
-            (username.strip(),),
-        ).fetchone()
-
-    if user and verify_password(password, user["password_hash"]):
-        return dict(user)
-    return None
-
-
-def get_user(user_id):
-    with get_connection() as conn:
-        user = conn.execute(
-            "SELECT id, username, owner_name, business_name FROM users WHERE id=%s",
-            (user_id,),
-        ).fetchone()
-    return dict(user) if user else None
-
-
-def update_user_profile(user_id, owner_name, business_name):
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE users SET owner_name=%s, business_name=%s WHERE id=%s",
-            (owner_name.strip(), business_name.strip(), user_id),
-        )
-
-
-# =========================================================
-# MANAJEMEN MENU
-# =========================================================
-def load_menus(user_id, active_only=False):
-    query = """
-        SELECT * FROM menus
-        WHERE user_id = %s
-    """
-    if active_only:
-        query += " AND aktif = TRUE"
-    query += " ORDER BY aktif DESC, nama_menu ASC"
-
-    with get_connection() as conn:
-        rows = conn.execute(query, (user_id,)).fetchall()
-    return pd.DataFrame([dict(row) for row in rows])
-
-
-def add_menu(user_id, nama_menu, harga_jual, biaya_produksi):
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO menus
-                (user_id, nama_menu, harga_jual_default, biaya_produksi_default)
-            VALUES (%s, %s, %s, %s)
-            """,
-            (user_id, nama_menu.strip(), float(harga_jual), float(biaya_produksi)),
-        )
-
-
-def update_menu(user_id, menu_id, nama_menu, harga_jual, biaya_produksi):
-    with get_connection() as conn:
-        conn.execute(
-            """
-            UPDATE menus
-            SET nama_menu=%s, harga_jual_default=%s, biaya_produksi_default=%s
-            WHERE id=%s AND user_id=%s
-            """,
-            (nama_menu.strip(), float(harga_jual), float(biaya_produksi),
-             int(menu_id), user_id),
-        )
-
-
-def set_menu_active(user_id, menu_id, active):
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE menus SET aktif=%s WHERE id=%s AND user_id=%s",
-            (bool(active), int(menu_id), user_id),
-        )
-
-
-# =========================================================
-# DATA HARIAN
-# =========================================================
-def load_data(user_id, menu_id=None, include_archived=True):
-    query = """
-        SELECT
-            d.*,
-            m.nama_menu,
-            (d.penjualan * d.harga_jual) AS pendapatan,
-            (d.produksi * d.biaya_produksi) AS total_biaya,
-            ((d.penjualan * d.harga_jual) -
-             (d.produksi * d.biaya_produksi)) AS keuntungan
-        FROM data_harian d
-        INNER JOIN menus m ON m.id = d.menu_id
-        WHERE d.user_id = %s
-    """
-    params = [user_id]
-    if menu_id is not None:
-        query += " AND d.menu_id = %s"
-        params.append(int(menu_id))
-    if not include_archived:
-        query += " AND m.aktif = TRUE"
-    query += " ORDER BY d.tanggal ASC, m.nama_menu ASC"
-
-    with get_connection() as conn:
-        rows = conn.execute(query, tuple(params)).fetchall()
-
-    df = pd.DataFrame([dict(row) for row in rows])
-    if not df.empty:
-        df["tanggal"] = pd.to_datetime(df["tanggal"]).dt.date
-    return df
-
-
-def save_data(user_id, menu_id, tanggal, produksi, penjualan, sisa_produk,
-              harga_jual, biaya_produksi, edit_id=None):
-    with get_connection() as conn:
-        if edit_id is None:
-            conn.execute(
-                """
-                INSERT INTO data_harian
-                    (user_id, menu_id, tanggal, produksi, penjualan, sisa_ayam,
-                     harga_jual, biaya_produksi)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (user_id, int(menu_id), str(tanggal), int(produksi),
-                 int(penjualan), int(sisa_produk), float(harga_jual),
-                 float(biaya_produksi)),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE data_harian
-                SET menu_id=%s, tanggal=%s, produksi=%s, penjualan=%s,
-                    sisa_ayam=%s, harga_jual=%s, biaya_produksi=%s
-                WHERE id=%s AND user_id=%s
-                """,
-                (int(menu_id), str(tanggal), int(produksi), int(penjualan),
-                 int(sisa_produk), float(harga_jual), float(biaya_produksi),
-                 int(edit_id), user_id),
-            )
-
-
-def save_many_daily_rows(user_id, tanggal, rows):
-    """Simpan semua menu pada satu tanggal dalam satu transaksi."""
-    with get_connection() as conn:
-        for row in rows:
-            conn.execute(
-                """
-                INSERT INTO data_harian
-                    (user_id, menu_id, tanggal, produksi, penjualan, sisa_ayam,
-                     harga_jual, biaya_produksi)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (user_id, menu_id, tanggal)
-                DO UPDATE SET
-                    produksi = EXCLUDED.produksi,
-                    penjualan = EXCLUDED.penjualan,
-                    sisa_ayam = EXCLUDED.sisa_ayam,
-                    harga_jual = EXCLUDED.harga_jual,
-                    biaya_produksi = EXCLUDED.biaya_produksi
-                """,
-                (user_id, int(row["menu_id"]), str(tanggal),
-                 int(row["produksi"]), int(row["penjualan"]),
-                 int(row["sisa_produk"]), float(row["harga_jual"]),
-                 float(row["biaya_produksi"])),
-            )
-
-
-def delete_data(user_id, row_id):
-    with get_connection() as conn:
-        conn.execute(
-            "DELETE FROM data_harian WHERE id=%s AND user_id=%s",
-            (int(row_id), user_id),
-        )
-
-
-# =========================================================
-# PERAMALAN DAN FORMAT
-# =========================================================
-def get_forecast(dataframe):
-    """
-    Moving Average 7 catatan penjualan terakhir untuk satu menu.
-    Menggunakan catatan yang tersedia, bukan mengisi tanggal kosong menjadi nol.
-    """
-    if dataframe.empty:
-        return None, 0, 0
-
-    ordered = dataframe.sort_values("tanggal")
-    recent = ordered.tail(7)
-    forecast = float(recent["penjualan"].mean())
-    latest_leftover = int(ordered.iloc[-1]["sisa_ayam"])
-    recommendation = max(0, math.ceil(forecast - latest_leftover))
-    return forecast, latest_leftover, recommendation
-
-
-def rupiah(value):
-    return "Rp" + f"{float(value):,.0f}".replace(",", ".")
-
-
-def safe_int(value):
-    return int(value) if pd.notna(value) else 0
-
-
-# =========================================================
-# INISIALISASI
-# =========================================================
-try:
-    init_db()
-except Exception as exc:
-    st.error("Database belum siap atau proses migrasi mengalami kendala.")
-    st.code(str(exc))
-    st.info(
-        "Jangan menghapus tabel Supabase. Periksa koneksi database dan pastikan "
-        "akun database memiliki izin untuk membuat/mengubah tabel."
-    )
-    st.stop()
-
-if "user_id" not in st.session_state:
-    st.session_state.user_id = None
-
-
-# =========================================================
-# CSS / TAMPILAN
-# =========================================================
 st.markdown("""
 <style>
-    .stApp { background-color: #fbfaf2; color: #203b2b; }
-    .stApp p, .stApp label, .stApp span, .stApp li,
-    .stApp [data-testid="stMarkdownContainer"] { color: #203b2b; }
-    h1, h2, h3, h4, h5, h6 {
-        color: #285d35 !important; font-weight: 700;
-    }
-    [data-testid="stSidebar"] { background-color: #eaf2dc; }
-    [data-testid="stSidebar"] * { color: #244d2d !important; }
-    .stTextInput input, .stNumberInput input,
-    .stDateInput input, [data-baseweb="select"] * {
-        color: #203b2b !important; background-color: #fffefa !important;
-    }
-    input::placeholder { color: #788477 !important; opacity: 1; }
-    div.stButton > button[kind="primary"],
-    div.stFormSubmitButton > button[kind="primary"] {
-        background: #34763d; color: #ffffff !important;
-        border-radius: 12px; border: 0; min-height: 42px; font-weight: 600;
-    }
-    div.stButton > button, div.stFormSubmitButton > button {
-        border-radius: 12px; color: #285d35 !important; border-color: #8baa7c;
-    }
-    [data-testid="stMetric"] {
-        background: #edf4e3; padding: 14px; border-radius: 14px;
-        border: 1px solid #dce9ce;
-    }
-    [data-testid="stMetric"] label,
-    [data-testid="stMetric"] [data-testid="stMetricValue"],
-    [data-testid="stMetric"] [data-testid="stMetricDelta"] {
-        color: #244d2d !important;
-    }
-    .intro {
-        background: #e8f1d9; padding: 18px 22px; border-radius: 18px;
-        color: #244d2d !important; margin-bottom: 14px;
-    }
-    .intro * { color: #244d2d !important; }
-    .recommendation {
-        background: #e4f0dc; padding: 18px; border-radius: 18px;
-        border: 1px solid #c9dfbd; color: #244d2d !important;
-    }
-    .recommendation * { color: #244d2d !important; }
-    [data-testid="stAlert"] * { color: #203b2b !important; }
+.stApp {
+    background-color: #F7F9F4;
+    color: #263B2D;
+}
+
+h1, h2, h3 {
+    color: #245D3A !important;
+}
+
+.hero {
+    background: linear-gradient(135deg, #E4F0E3, #F1F6E9);
+    padding: 40px 30px;
+    border-radius: 20px;
+    text-align: center;
+    margin-bottom: 25px;
+}
+
+.hero h1 {
+    font-size: 38px;
+    font-weight: 800;
+    margin-bottom: 10px;
+}
+
+.hero p {
+    font-size: 18px;
+    color: #526653;
+}
+
+.feature, .form-card {
+    background: white;
+    padding: 22px;
+    border-radius: 15px;
+    border: 1px solid #DCE8D8;
+}
+
+.feature {
+    min-height: 150px;
+}
+
+.feature h3 {
+    font-size: 19px;
+}
+
+.feature p {
+    color: #58685C;
+    font-size: 15px;
+}
+
+div.stButton > button,
+div.stFormSubmitButton > button {
+    background-color: #347A49;
+    color: white;
+    border: none;
+    border-radius: 10px;
+    padding: 10px;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+div.stButton > button:hover,
+div.stFormSubmitButton > button:hover {
+    background-color: #245D3A;
+    color: white;
+}
+
+input {
+    border-radius: 8px !important;
+}
+
+/* Memperjelas tulisan label pada form register dan login */
+.stTextInput label,
+.stTextInput label p {
+    color: #245D3A !important;
+    font-weight: 600 !important;
+}
+
+.stTextInput input {
+    color: #263B2D !important;
+    background-color: #FFFFFF !important;
+}
+
+.stTextInput input::placeholder {
+    color: #7A877D !important;
+    opacity: 1 !important;
+}
+
+/* Warna tulisan sidebar */
+[data-testid="stSidebar"] {
+    background-color: #EAF2E7 !important;
+}
+
+[data-testid="stSidebar"] * {
+    color: #263B2D !important;
+}
+
+/* Tulisan pilihan menu */
+[data-testid="stSidebar"] label {
+    color: #245D3A !important;
+    font-weight: 600 !important;
+}
+
+/* Menu yang sedang dipilih */
+[data-testid="stSidebar"] [aria-checked="true"] p {
+    color: #245D3A !important;
+    font-weight: 700 !important;
+}
+
+/* Memperbaiki warna teks seluruh halaman */
+.stApp,
+.stApp p,
+.stApp span,
+.stApp label,
+.stApp li,
+.stMarkdown,
+.stMarkdown p {
+    color: #263B2D;
+}
+
+/* Judul dan subjudul */
+h1, h2, h3, h4, h5, h6 {
+    color: #245D3A !important;
+}
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+    background-color: #EAF2E7 !important;
+}
+
+[data-testid="stSidebar"] p,
+[data-testid="stSidebar"] span,
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] div {
+    color: #263B2D !important;
+}
+
+/* Radio menu sidebar */
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    color: #245D3A !important;
+}
+
+/* Input angka dan tanggal */
+.stNumberInput input,
+.stDateInput input,
+.stSelectbox div,
+.stTextArea textarea {
+    color: #263B2D !important;
+    background-color: #FFFFFF !important;
+}
+
+/* Tabel */
+[data-testid="stDataFrame"] {
+    color: #263B2D !important;
+}
+
+/* Tombol tetap putih di atas hijau */
+div.stButton > button,
+div.stFormSubmitButton > button {
+    color: #FFFFFF !important;
+}
+
+/* Warna angka pada kartu ringkasan dashboard */
+[data-testid="stMetricValue"] {
+    color: #245D3A !important;
+}
+
+/* Warna label Total Menu, Total Produksi, dll. */
+[data-testid="stMetricLabel"] {
+    color: #526653 !important;
+}
+
+/* Warna teks tambahan pada metric */
+[data-testid="stMetricDelta"] {
+    color: #347A49 !important;
+}
+
 </style>
 """, unsafe_allow_html=True)
 
+# ==========================================
+# FUNGSI LOGIN
+# ==========================================
 
-# =========================================================
-# LOGIN & REGISTRASI
-# =========================================================
-if st.session_state.user_id is None:
-    st.markdown(
-        """
-        <div style="text-align:center;padding:30px 10px 12px 10px;">
-            <div style="font-size:52px;">🌿</div>
-            <h1 style="color:#285d35;">SI-PRO IKM</h1>
-            <p style="color:#526653;">Sistem Pendukung Keputusan Produksi</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def login(username, password):
+    try:
+        email_internal = username.strip().lower() + "@sipro-ikm.local"
 
-    left, center, right = st.columns([1, 1.25, 1])
-    with center:
-        tab_login, tab_register = st.tabs(["Masuk", "Daftar Akun"])
-
-        with tab_login:
-            with st.form("login_form"):
-                st.subheader("Selamat Datang")
-                login_username = st.text_input("Username")
-                login_password = st.text_input("Password", type="password")
-                login_submit = st.form_submit_button(
-                    "Masuk", type="primary", use_container_width=True
-                )
-            if login_submit:
-                user = authenticate_user(login_username, login_password)
-                if user:
-                    st.session_state.user_id = user["id"]
-                    st.rerun()
-                else:
-                    st.error("Username atau password salah.")
-
-        with tab_register:
-            with st.form("register_form"):
-                st.subheader("Buat Akun Baru")
-                reg_owner = st.text_input("Nama pemilik usaha")
-                reg_business = st.text_input("Nama usaha")
-                reg_username = st.text_input("Buat username")
-                reg_password = st.text_input("Buat password", type="password")
-                reg_confirm = st.text_input("Konfirmasi password", type="password")
-                register_submit = st.form_submit_button(
-                    "Daftar", type="primary", use_container_width=True
-                )
-            if register_submit:
-                if not all([
-                    reg_owner.strip(), reg_business.strip(),
-                    reg_username.strip(), reg_password, reg_confirm,
-                ]):
-                    st.error("Semua kolom wajib diisi.")
-                elif len(reg_username.strip()) < 4:
-                    st.error("Username minimal 4 karakter.")
-                elif len(reg_password) < 8:
-                    st.error("Password minimal 8 karakter.")
-                elif reg_password != reg_confirm:
-                    st.error("Konfirmasi password tidak sama.")
-                else:
-                    try:
-                        create_user(
-                            reg_username, reg_password, reg_owner, reg_business
-                        )
-                        st.success(
-                            "Akun berhasil dibuat. Silakan masuk menggunakan akun baru."
-                        )
-                    except IntegrityError:
-                        st.error("Username sudah digunakan. Silakan pilih username lain.")
-    st.stop()
-
-
-# =========================================================
-# DATA PENGGUNA AKTIF
-# =========================================================
-user = get_user(st.session_state.user_id)
-if not user:
-    st.session_state.user_id = None
-    st.rerun()
-    st.stop()
-
-user_id = int(user["id"])
-menus_df = load_menus(user_id)
-active_menus = menus_df[menus_df["aktif"] == True].copy() if not menus_df.empty else menus_df
-df = load_data(user_id)
-
-
-# =========================================================
-# SIDEBAR / NAVIGASI
-# =========================================================
-st.sidebar.markdown("# 🌿 SI-PRO IKM")
-st.sidebar.caption(APP_SUBTITLE)
-st.sidebar.markdown(f"**{user['business_name']}**")
-st.sidebar.caption(f"Pemilik: {user['owner_name']}")
-st.sidebar.markdown("---")
-
-menu_page = st.sidebar.radio(
-    "Menu utama",
-    [
-        "Dashboard",
-        "Manajemen Menu",
-        "Input Data",
-        "Analisis",
-        "Rekomendasi Produksi",
-        "Riwayat",
-        "Profil Usaha",
-    ],
-)
-
-st.sidebar.markdown("---")
-if st.sidebar.button("Keluar", use_container_width=True):
-    st.session_state.user_id = None
-    st.rerun()
-st.sidebar.caption("© SI-PRO IKM")
-
-
-# =========================================================
-# DASHBOARD
-# =========================================================
-if menu_page == "Dashboard":
-    st.title("🌿 Dashboard")
-    st.markdown(
-        f'<div class="intro"><b>Selamat datang, {user["owner_name"]}!</b><br>'
-        f'Pantau produksi, penjualan, dan rekomendasi setiap menu '
-        f'{user["business_name"]} dalam satu halaman.</div>',
-        unsafe_allow_html=True,
-    )
-
-    if menus_df.empty or active_menus.empty:
-        st.info("Belum ada menu aktif. Tambahkan menu terlebih dahulu melalui Manajemen Menu.")
-    else:
-        active_ids = active_menus["id"].astype(int).tolist()
-        active_data = df[df["menu_id"].isin(active_ids)].copy() if not df.empty else pd.DataFrame()
-
-        if active_data.empty:
-            st.metric("Menu aktif", len(active_menus))
-            st.info("Menu sudah dibuat. Masukkan data harian untuk melihat ringkasan dan rekomendasi.")
-        else:
-            latest_date = active_data["tanggal"].max()
-            latest = active_data[active_data["tanggal"] == latest_date]
-            total_production = int(latest["produksi"].sum())
-            total_sales = int(latest["penjualan"].sum())
-            total_leftover = int(latest["sisa_ayam"].sum())
-            total_revenue = float(latest["pendapatan"].sum())
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Menu aktif", len(active_menus))
-            c2.metric("Produksi pada data terakhir", f"{total_production} porsi")
-            c3.metric("Penjualan pada data terakhir", f"{total_sales} porsi")
-            c4.metric("Pendapatan pada data terakhir", rupiah(total_revenue))
-
-            st.caption(f"Ringkasan data terakhir: {latest_date:%d %B %Y}")
-            st.subheader("Rekomendasi Produksi per Menu")
-            recommendation_rows = []
-            for _, menu_row in active_menus.iterrows():
-                menu_data = active_data[active_data["menu_id"] == int(menu_row["id"])]
-                forecast, leftover, recommendation = get_forecast(menu_data)
-                if forecast is not None:
-                    recommendation_rows.append({
-                        "Menu": menu_row["nama_menu"],
-                        "Rata-rata permintaan": round(forecast, 1),
-                        "Sisa layak jual terakhir": leftover,
-                        "Rekomendasi produksi": recommendation,
-                    })
-            if recommendation_rows:
-                st.dataframe(
-                    pd.DataFrame(recommendation_rows),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-
-            chart_df = active_data.sort_values("tanggal").tail(30)
-            st.subheader("Tren Penjualan per Menu")
-            fig = px.line(
-                chart_df, x="tanggal", y="penjualan", color="nama_menu",
-                markers=True,
-                labels={
-                    "tanggal": "Tanggal", "penjualan": "Penjualan (porsi)",
-                    "nama_menu": "Menu",
-                },
-            )
-            fig.update_layout(
-                paper_bgcolor="#fbfaf2", plot_bgcolor="#fffefa",
-                font_color="#244d2d",
-            )
-            st.plotly_chart(fig, use_container_width=True)
-
-
-# =========================================================
-# MANAJEMEN MENU
-# =========================================================
-elif menu_page == "Manajemen Menu":
-    st.title("🍽️ Manajemen Menu")
-    st.markdown(
-        '<div class="intro">Tambahkan semua produk atau menu yang dijual oleh usaha. '
-        'Setiap menu memiliki riwayat penjualan dan peramalan masing-masing.</div>',
-        unsafe_allow_html=True,
-    )
-
-    with st.expander("➕ Tambah Menu Baru", expanded=menus_df.empty):
-        with st.form("add_menu_form", clear_on_submit=True):
-            nama_menu = st.text_input("Nama menu", placeholder="Contoh: Ayam Geprek")
-            m1, m2 = st.columns(2)
-            with m1:
-                harga_default = st.number_input(
-                    "Harga jual default per porsi (Rp)", min_value=0,
-                    value=0, step=500,
-                )
-            with m2:
-                biaya_default = st.number_input(
-                    "Biaya produksi default per porsi (Rp)", min_value=0,
-                    value=0, step=500,
-                )
-            add_submit = st.form_submit_button(
-                "Simpan Menu", type="primary", use_container_width=True
-            )
-        if add_submit:
-            if not nama_menu.strip():
-                st.error("Nama menu wajib diisi.")
-            else:
-                try:
-                    add_menu(user_id, nama_menu, harga_default, biaya_default)
-                    st.success(f"Menu '{nama_menu.strip()}' berhasil ditambahkan.")
-                    st.rerun()
-                except IntegrityError:
-                    st.error("Nama menu tersebut sudah terdaftar pada usaha ini.")
-
-    st.subheader("Daftar Menu")
-    if menus_df.empty:
-        st.info("Belum ada menu. Tambahkan menu pertama usaha kamu.")
-    else:
-        display_menus = menus_df.copy()
-        display_menus["Status"] = display_menus["aktif"].map(
-            {True: "Aktif", False: "Diarsipkan"}
-        )
-        display_menus["Harga jual default"] = display_menus[
-            "harga_jual_default"
-        ].apply(rupiah)
-        display_menus["Biaya produksi default"] = display_menus[
-            "biaya_produksi_default"
-        ].apply(rupiah)
-        st.dataframe(
-            display_menus[[
-                "nama_menu", "Harga jual default",
-                "Biaya produksi default", "Status",
-            ]].rename(columns={"nama_menu": "Nama menu"}),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        st.markdown("---")
-        st.subheader("Edit atau Arsipkan Menu")
-        menu_options = {
-            f"{row['nama_menu']} — {'Aktif' if row['aktif'] else 'Diarsipkan'}":
-                int(row["id"])
-            for _, row in menus_df.iterrows()
-        }
-        selected_menu_label = st.selectbox(
-            "Pilih menu", list(menu_options.keys()), key="manage_menu_select"
-        )
-        selected_menu_id = menu_options[selected_menu_label]
-        selected_menu = menus_df[
-            menus_df["id"] == selected_menu_id
-        ].iloc[0]
-
-        with st.expander("✏️ Edit informasi menu"):
-            with st.form(f"edit_menu_{selected_menu_id}"):
-                edit_menu_name = st.text_input(
-                    "Nama menu", value=selected_menu["nama_menu"]
-                )
-                em1, em2 = st.columns(2)
-                with em1:
-                    edit_menu_price = st.number_input(
-                        "Harga jual default (Rp)", min_value=0,
-                        value=int(selected_menu["harga_jual_default"]),
-                        step=500,
-                    )
-                with em2:
-                    edit_menu_cost = st.number_input(
-                        "Biaya produksi default (Rp)", min_value=0,
-                        value=int(selected_menu["biaya_produksi_default"]),
-                        step=500,
-                    )
-                edit_menu_submit = st.form_submit_button(
-                    "Simpan Perubahan", type="primary"
-                )
-            if edit_menu_submit:
-                if not edit_menu_name.strip():
-                    st.error("Nama menu tidak boleh kosong.")
-                else:
-                    try:
-                        update_menu(
-                            user_id, selected_menu_id, edit_menu_name,
-                            edit_menu_price, edit_menu_cost,
-                        )
-                        st.success("Informasi menu berhasil diperbarui.")
-                        st.rerun()
-                    except IntegrityError:
-                        st.error("Nama menu tersebut sudah digunakan.")
-
-        if selected_menu["aktif"]:
-            st.warning(
-                "Jika menu tidak lagi dijual, arsipkan menu agar riwayat lama "
-                "tetap tersimpan dan menu tidak muncul pada input harian."
-            )
-            if st.button("Arsipkan Menu Ini", key=f"archive_{selected_menu_id}"):
-                set_menu_active(user_id, selected_menu_id, False)
-                st.success("Menu berhasil diarsipkan.")
-                st.rerun()
-        else:
-            if st.button("Aktifkan Kembali Menu Ini", key=f"activate_{selected_menu_id}"):
-                set_menu_active(user_id, selected_menu_id, True)
-                st.success("Menu berhasil diaktifkan kembali.")
-                st.rerun()
-
-
-# =========================================================
-# INPUT DATA
-# =========================================================
-elif menu_page == "Input Data":
-    st.title("📝 Input Data Harian")
-    st.markdown(
-        '<div class="intro">Masukkan data semua menu pada tanggal yang sama. '
-        'Data setiap menu disimpan dan dianalisis secara terpisah.</div>',
-        unsafe_allow_html=True,
-    )
-
-    if active_menus.empty:
-        st.warning("Belum ada menu aktif. Tambahkan menu terlebih dahulu di Manajemen Menu.")
-    else:
-        input_date = st.date_input("Tanggal pencatatan", value=date.today())
-        st.caption(
-            "Isi data untuk setiap menu. Jika suatu menu tidak terjual pada hari tersebut, "
-            "masukkan penjualan 0 agar catatan hariannya tetap tercatat."
-        )
-
-        input_rows = []
-        with st.form("multi_menu_input_form"):
-            for _, menu_row in active_menus.iterrows():
-                menu_id = int(menu_row["id"])
-                st.markdown(f"### 🍽️ {menu_row['nama_menu']}")
-                col_a, col_b, col_c = st.columns(3)
-                with col_a:
-                    production = st.number_input(
-                        "Jumlah produksi (porsi)", min_value=0, step=1,
-                        key=f"input_prod_{menu_id}",
-                    )
-                    sales = st.number_input(
-                        "Jumlah terjual (porsi)", min_value=0, step=1,
-                        key=f"input_sales_{menu_id}",
-                    )
-                with col_b:
-                    leftover = st.number_input(
-                        "Sisa layak jual akhir hari (porsi)", min_value=0, step=1,
-                        key=f"input_left_{menu_id}",
-                    )
-                    price = st.number_input(
-                        "Harga jual per porsi (Rp)", min_value=0, step=500,
-                        value=int(menu_row["harga_jual_default"]),
-                        key=f"input_price_{menu_id}",
-                    )
-                with col_c:
-                    cost = st.number_input(
-                        "Biaya produksi per porsi (Rp)", min_value=0, step=500,
-                        value=int(menu_row["biaya_produksi_default"]),
-                        key=f"input_cost_{menu_id}",
-                    )
-                input_rows.append({
-                    "menu_id": menu_id,
-                    "produksi": production,
-                    "penjualan": sales,
-                    "sisa_produk": leftover,
-                    "harga_jual": price,
-                    "biaya_produksi": cost,
-                })
-                st.markdown("---")
-
-            input_submit = st.form_submit_button(
-                "💾 Simpan Data Semua Menu", type="primary",
-                use_container_width=True,
-            )
-
-        if input_submit:
-            try:
-                save_many_daily_rows(user_id, input_date, input_rows)
-                st.success(
-                    "Data semua menu berhasil disimpan. Jika tanggal dan menu "
-                    "sudah pernah diinput, catatan tersebut diperbarui."
-                )
-                st.rerun()
-            except Exception as exc:
-                st.error("Data belum berhasil disimpan.")
-                st.caption(str(exc))
-
-
-# =========================================================
-# ANALISIS
-# =========================================================
-elif menu_page == "Analisis":
-    st.title("📊 Analisis Penjualan")
-    if active_menus.empty:
-        st.info("Tambahkan menu terlebih dahulu melalui Manajemen Menu.")
-    else:
-        selected_analysis_menu = st.selectbox(
-            "Pilih menu yang akan dianalisis",
-            active_menus["id"].tolist(),
-            format_func=lambda x: active_menus.loc[
-                active_menus["id"] == x, "nama_menu"
-            ].iloc[0],
-        )
-        menu_data = load_data(user_id, menu_id=int(selected_analysis_menu))
-        if menu_data.empty:
-            st.info("Belum ada data untuk menu ini. Masukkan data harian terlebih dahulu.")
-        else:
-            min_date = min(menu_data["tanggal"])
-            max_date = max(menu_data["tanggal"])
-            period = st.date_input(
-                "Pilih rentang tanggal",
-                value=(min_date, max_date),
-                min_value=min_date,
-                max_value=max_date,
-                key=f"analysis_period_{selected_analysis_menu}",
-            )
-            if isinstance(period, tuple) and len(period) == 2:
-                start_date, end_date = period
-                view = menu_data[
-                    (menu_data["tanggal"] >= start_date)
-                    & (menu_data["tanggal"] <= end_date)
-                ]
-            else:
-                view = menu_data.copy()
-
-            if view.empty:
-                st.warning("Tidak ada data pada rentang tanggal yang dipilih.")
-            else:
-                avg_sales = view["penjualan"].mean()
-                total_sales = view["penjualan"].sum()
-                total_production = view["produksi"].sum()
-                highest = view["penjualan"].max()
-                lowest = view["penjualan"].min()
-                avg_leftover = view["sisa_ayam"].mean()
-                total_revenue = view["pendapatan"].sum()
-                total_profit = view["keuntungan"].sum()
-
-                a, b, c = st.columns(3)
-                a.metric("Rata-rata penjualan", f"{avg_sales:.1f} porsi/hari")
-                b.metric("Penjualan tertinggi", f"{int(highest)} porsi")
-                c.metric("Penjualan terendah", f"{int(lowest)} porsi")
-                d, e, f = st.columns(3)
-                d.metric("Total produksi", f"{int(total_production)} porsi")
-                e.metric("Total penjualan", f"{int(total_sales)} porsi")
-                f.metric("Rata-rata sisa produk", f"{avg_leftover:.1f} porsi")
-                g, h = st.columns(2)
-                g.metric("Total pendapatan", rupiah(total_revenue))
-                h.metric("Estimasi keuntungan", rupiah(total_profit))
-
-                fig = px.line(
-                    view, x="tanggal", y="penjualan", markers=True,
-                    title="Tren penjualan harian",
-                    labels={"tanggal": "Tanggal", "penjualan": "Penjualan (porsi)"},
-                )
-                fig.update_traces(line_color="#6F9F72")
-                fig.update_layout(
-                    paper_bgcolor="#fbfaf2", plot_bgcolor="#fffefa",
-                    font_color="#244d2d",
-                )
-                st.plotly_chart(fig, use_container_width=True)
-
-                compare = view.melt(
-                    id_vars="tanggal",
-                    value_vars=["produksi", "penjualan"],
-                    var_name="Jenis", value_name="Jumlah (porsi)",
-                )
-                fig2 = px.bar(
-                    compare, x="tanggal", y="Jumlah (porsi)", color="Jenis",
-                    barmode="group", title="Produksi dibandingkan penjualan",
-                    color_discrete_map={
-                        "produksi": "#91B9CF", "penjualan": "#D99A7C",
-                    },
-                )
-                fig2.update_layout(
-                    paper_bgcolor="#fbfaf2", plot_bgcolor="#fffefa",
-                    font_color="#244d2d",
-                )
-                st.plotly_chart(fig2, use_container_width=True)
-
-
-# =========================================================
-# REKOMENDASI PRODUKSI
-# =========================================================
-elif menu_page == "Rekomendasi Produksi":
-    st.title("💡 Rekomendasi Produksi")
-    st.markdown(
-        '<div class="intro">Sistem menghitung Moving Average dari maksimal '
-        'tujuh catatan penjualan terbaru untuk setiap menu. Rekomendasi produksi '
-        'mengurangi estimasi permintaan dengan sisa produk layak jual terakhir.</div>',
-        unsafe_allow_html=True,
-    )
-
-    if active_menus.empty:
-        st.warning("Tambahkan menu terlebih dahulu melalui Manajemen Menu.")
-    else:
-        recommendation_rows = []
-        detail_by_menu = {}
-        for _, menu_row in active_menus.iterrows():
-            menu_id = int(menu_row["id"])
-            menu_data = load_data(user_id, menu_id=menu_id)
-            forecast, leftover, recommendation = get_forecast(menu_data)
-            if forecast is None:
-                recommendation_rows.append({
-                    "Menu": menu_row["nama_menu"],
-                    "Data tersedia": 0,
-                    "Estimasi permintaan (porsi)": "-",
-                    "Sisa layak jual (porsi)": "-",
-                    "Rekomendasi produksi (porsi)": "Belum ada data",
-                })
-            else:
-                recommendation_rows.append({
-                    "Menu": menu_row["nama_menu"],
-                    "Data tersedia": len(menu_data),
-                    "Estimasi permintaan (porsi)": round(forecast, 1),
-                    "Sisa layak jual (porsi)": leftover,
-                    "Rekomendasi produksi (porsi)": recommendation,
-                })
-                detail_by_menu[menu_id] = menu_data
-
-        result_df = pd.DataFrame(recommendation_rows)
-        st.subheader("Tabel Rekomendasi per Menu")
-        st.dataframe(result_df, use_container_width=True, hide_index=True)
-
-        numeric_recommendations = [
-            row["Rekomendasi produksi (porsi)"]
-            for row in recommendation_rows
-            if isinstance(row["Rekomendasi produksi (porsi)"], int)
-        ]
-        if numeric_recommendations:
-            st.markdown("---")
-            st.subheader("Total Rencana Produksi")
-            st.metric(
-                "Total seluruh menu",
-                f"{sum(numeric_recommendations)} porsi",
-            )
-            st.caption(
-                "Total merupakan penjumlahan rekomendasi menu yang sudah memiliki "
-                "data historis. Menu tanpa data belum dapat dihitung."
-            )
-
-        with st.expander("Lihat dasar perhitungan setiap menu"):
-            for _, menu_row in active_menus.iterrows():
-                menu_id = int(menu_row["id"])
-                if menu_id not in detail_by_menu:
-                    st.write(f"**{menu_row['nama_menu']}**: belum memiliki data historis.")
-                    continue
-                menu_data = detail_by_menu[menu_id].sort_values("tanggal").tail(7)
-                st.markdown(f"**{menu_row['nama_menu']}**")
-                st.dataframe(
-                    menu_data[["tanggal", "penjualan", "sisa_ayam"]].rename(
-                        columns={
-                            "tanggal": "Tanggal",
-                            "penjualan": "Penjualan (porsi)",
-                            "sisa_ayam": "Sisa layak jual (porsi)",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-                if len(menu_data) < 7:
-                    st.caption(
-                        f"Perhitungan menggunakan {len(menu_data)} catatan yang tersedia."
-                    )
-
-
-# =========================================================
-# RIWAYAT
-# =========================================================
-elif menu_page == "Riwayat":
-    st.title("🗂️ Riwayat Data Harian")
-    if df.empty:
-        st.info("Belum ada data yang tersimpan.")
-    else:
-        history = df.sort_values("tanggal", ascending=False).copy()
-        menu_filter_options = ["Semua menu"] + sorted(history["nama_menu"].unique().tolist())
-        selected_history_menu = st.selectbox(
-            "Filter menu", menu_filter_options
-        )
-        if selected_history_menu != "Semua menu":
-            history = history[history["nama_menu"] == selected_history_menu]
-
-        filter_by_date = st.checkbox("Filter berdasarkan tanggal tertentu")
-        if filter_by_date:
-            selected_date = st.date_input("Pilih tanggal", value=date.today())
-            history = history[history["tanggal"] == selected_date]
-
-        display = history.rename(columns={
-            "nama_menu": "Menu",
-            "tanggal": "Tanggal",
-            "produksi": "Produksi (porsi)",
-            "penjualan": "Penjualan (porsi)",
-            "sisa_ayam": "Sisa produk (porsi)",
-            "harga_jual": "Harga jual/porsi",
-            "biaya_produksi": "Biaya produksi/porsi",
-            "pendapatan": "Pendapatan",
-            "total_biaya": "Total biaya produksi",
-            "keuntungan": "Estimasi keuntungan",
+        result = supabase.auth.sign_in_with_password({
+            "email": email_internal,
+            "password": password
         })
-        cols = [
-            "Tanggal", "Menu", "Produksi (porsi)", "Penjualan (porsi)",
-            "Sisa produk (porsi)", "Harga jual/porsi",
-            "Biaya produksi/porsi", "Pendapatan",
-            "Total biaya produksi", "Estimasi keuntungan",
-        ]
-        st.dataframe(
-            display[cols], use_container_width=True, hide_index=True
-        )
 
-        csv = history.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "⬇️ Download riwayat (CSV)",
-            data=csv,
-            file_name="riwayat_data_usaha.csv",
-            mime="text/csv",
-        )
+        st.session_state.user = result.user
+        st.session_state.page = "dashboard"
+        st.rerun()
 
-        st.markdown("---")
-        st.subheader("Edit atau Hapus Data")
-        if not history.empty:
-            options = {
-                f"{row['tanggal']} — {row['nama_menu']} — "
-                f"{int(row['penjualan'])} porsi terjual": int(row["id"])
-                for _, row in history.iterrows()
+    except Exception:
+        st.error("Username atau password salah.")
+
+# ==========================================
+# FUNGSI REGISTRASI
+# ==========================================
+
+def register(username, password, owner_name, business_name):
+    try:
+        email_internal = username.strip().lower() + "@sipro-ikm.local"
+
+        result = supabase.auth.sign_up({
+            "email": email_internal,
+            "password": password,
+            "options": {
+                "data": {
+                    "username": username.strip(),
+                    "owner_name": owner_name.strip(),
+                    "business_name": business_name.strip()
+                }
             }
-            selected_label = st.selectbox("Pilih catatan", list(options.keys()))
-            selected_id = options[selected_label]
-            selected = df[df["id"] == selected_id].iloc[0]
+        })
 
-            all_menu_options = {
-                int(row["id"]): row["nama_menu"]
-                for _, row in menus_df.iterrows()
-            }
-            with st.expander("✏️ Edit catatan terpilih"):
-                with st.form(f"edit_data_form_{selected_id}"):
-                    edit_menu_id = st.selectbox(
-                        "Menu",
-                        list(all_menu_options.keys()),
-                        index=list(all_menu_options.keys()).index(int(selected["menu_id"])),
-                        format_func=lambda x: all_menu_options[x],
-                    )
-                    edit_tanggal = st.date_input(
-                        "Tanggal", value=selected["tanggal"],
-                        key=f"edit_date_{selected_id}",
-                    )
-                    e1, e2 = st.columns(2)
-                    with e1:
-                        edit_produksi = st.number_input(
-                            "Produksi (porsi)", min_value=0,
-                            value=int(selected["produksi"]), step=1,
-                        )
-                        edit_penjualan = st.number_input(
-                            "Penjualan (porsi)", min_value=0,
-                            value=int(selected["penjualan"]), step=1,
-                        )
-                        edit_sisa = st.number_input(
-                            "Sisa layak jual akhir hari (porsi)", min_value=0,
-                            value=int(selected["sisa_ayam"]), step=1,
-                        )
-                    with e2:
-                        edit_harga = st.number_input(
-                            "Harga jual/porsi (Rp)", min_value=0,
-                            value=int(selected["harga_jual"]), step=500,
-                        )
-                        edit_biaya = st.number_input(
-                            "Biaya produksi/porsi (Rp)", min_value=0,
-                            value=int(selected["biaya_produksi"]), step=500,
-                        )
-                    update = st.form_submit_button(
-                        "Simpan Perubahan", type="primary"
-                    )
-                    if update:
-                        try:
-                            save_data(
-                                user_id, edit_menu_id, edit_tanggal,
-                                int(edit_produksi), int(edit_penjualan),
-                                int(edit_sisa), float(edit_harga),
-                                float(edit_biaya), edit_id=selected_id,
-                            )
-                            st.success("Data berhasil diperbarui.")
-                            st.rerun()
-                        except IntegrityError:
-                            st.error(
-                                "Menu tersebut sudah memiliki catatan pada tanggal ini."
-                            )
-
-            with st.expander("🗑️ Hapus catatan terpilih"):
-                st.warning("Data yang dihapus tidak dapat dikembalikan.")
-                confirm = st.checkbox(
-                    "Saya yakin ingin menghapus data ini.",
-                    key=f"confirm_delete_{selected_id}",
-                )
-                if st.button(
-                    "Hapus Data", disabled=not confirm,
-                    key=f"delete_{selected_id}",
-                ):
-                    delete_data(user_id, selected_id)
-                    st.success("Data berhasil dihapus.")
-                    st.rerun()
-        else:
-            st.info("Tidak ada catatan pada filter yang dipilih.")
-
-
-# =========================================================
-# PROFIL USAHA
-# =========================================================
-elif menu_page == "Profil Usaha":
-    st.title("🏪 Profil Usaha")
-    st.write("Perbarui identitas pemilik dan nama usaha yang ditampilkan di aplikasi.")
-
-    with st.form("profile_form"):
-        owner_name = st.text_input(
-            "Nama pemilik usaha", value=user["owner_name"]
-        )
-        business_name = st.text_input(
-            "Nama usaha", value=user["business_name"]
-        )
-        profile_submit = st.form_submit_button(
-            "Simpan Profil", type="primary"
-        )
-
-    if profile_submit:
-        if not owner_name.strip() or not business_name.strip():
-            st.error("Nama pemilik dan nama usaha tidak boleh kosong.")
-        else:
-            update_user_profile(user_id, owner_name, business_name)
-            st.success("Profil usaha berhasil diperbarui.")
+        if result.user:
+            st.success("Pendaftaran berhasil! Silakan login.")
+            st.session_state.page = "login"
             st.rerun()
+        else:
+            st.error("Pendaftaran belum berhasil.")
+
+    except Exception as e:
+        st.error("Pendaftaran gagal. Username mungkin sudah digunakan.")
+        st.caption(str(e))
+
+# ==========================================
+# HALAMAN BERANDA
+# ==========================================
+
+if st.session_state.user is None and st.session_state.page == "beranda":
+
+    st.markdown("""
+    <div class="hero">
+        <div style="font-size:55px;">🌿</div>
+        <h1>SI-PRO IKM</h1>
+        <p>Sistem Pendukung Keputusan Produksi</p>
+        <p>
+            Bantu usaha Anda menentukan jumlah produksi
+            berdasarkan data penjualan.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown("## Selamat Datang!")
+
+    st.write(
+        "SI-PRO IKM merupakan aplikasi yang membantu "
+        "pelaku usaha kecil dan menengah dalam merencanakan "
+        "jumlah produksi berdasarkan riwayat penjualan."
+    )
+
+    st.markdown("## Fitur Utama")
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.markdown("""
+        <div class="feature">
+            <h3>📊 Analisis Penjualan</h3>
+            <p>Melihat perkembangan dan pola penjualan produk.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with col2:
+        st.markdown("""
+        <div class="feature">
+            <h3>🍽️ Manajemen Menu</h3>
+            <p>Mengelola berbagai produk yang dijual oleh usaha.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+    with col3:
+        st.markdown("""
+        <div class="feature">
+            <h3>💡 Rekomendasi Produksi</h3>
+            <p>Membantu menentukan jumlah produksi berdasarkan data historis.</p>
+        </div>
+        """, unsafe_allow_html=True)
 
     st.markdown("---")
-    st.info(
-        "SI-PRO IKM kini mendukung banyak menu dalam satu akun. Riwayat dari "
-        "versi satu-menu dipertahankan dan dipindahkan ke menu 'Menu Utama (data lama)'. "
-        "Kamu dapat mengganti nama menu tersebut melalui Manajemen Menu."
+
+    col1, col2, col3 = st.columns([1, 1, 1])
+
+    with col2:
+        if st.button("Masuk ke Akun", use_container_width=True):
+            st.session_state.page = "login"
+            st.rerun()
+
+        if st.button("Daftar Akun Baru", use_container_width=True):
+            st.session_state.page = "register"
+            st.rerun()
+
+# ==========================================
+# HALAMAN LOGIN
+# ==========================================
+
+elif st.session_state.page == "login":
+
+    st.markdown("<div class='hero'><h1>🌿 SI-PRO IKM</h1><p>Masuk ke akun usaha Anda</p></div>", unsafe_allow_html=True)
+
+    _, col, _ = st.columns([1, 1.5, 1])
+
+    with col:
+        st.markdown("### Login")
+
+        with st.form("login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+
+            submit = st.form_submit_button("Login", use_container_width=True)
+
+            if submit:
+                if username and password:
+                    login(username, password)
+                else:
+                    st.warning("Isi username dan password terlebih dahulu.")
+
+        if st.button("Belum punya akun? Daftar"):
+            st.session_state.page = "register"
+            st.rerun()
+
+        if st.button("← Kembali ke Beranda"):
+            st.session_state.page = "beranda"
+            st.rerun()
+
+# ==========================================
+# HALAMAN REGISTER
+# ==========================================
+
+elif st.session_state.page == "register":
+
+    st.markdown("<div class='hero'><h1>🌿 SI-PRO IKM</h1><p>Buat akun usaha baru</p></div>", unsafe_allow_html=True)
+
+    _, col, _ = st.columns([1, 1.5, 1])
+
+    with col:
+        st.markdown("### Registrasi")
+
+        with st.form("register_form"):
+            username = st.text_input("Username")
+            owner_name = st.text_input("Nama Pemilik Usaha")
+            business_name = st.text_input("Nama Usaha")
+            password = st.text_input("Password", type="password")
+            confirm_password = st.text_input("Konfirmasi Password", type="password")
+
+            submit = st.form_submit_button("Daftar Sekarang", use_container_width=True)
+
+            if submit:
+                if not all([username, owner_name, business_name, password, confirm_password]):
+                    st.warning("Semua kolom wajib diisi.")
+                elif len(username.strip()) < 3:
+                    st.warning("Username minimal 3 karakter.")
+                elif len(password) < 8:
+                    st.warning("Password minimal 8 karakter.")
+                elif password != confirm_password:
+                    st.error("Konfirmasi password tidak sama.")
+                else:
+                    register(username, password, owner_name, business_name)
+
+        if st.button("Sudah punya akun? Login"):
+            st.session_state.page = "login"
+            st.rerun()
+
+        if st.button("← Kembali ke Beranda"):
+            st.session_state.page = "beranda"
+            st.rerun()
+
+
+# ==========================================
+# DASHBOARD DAN MENU UTAMA
+# ==========================================
+
+else:
+
+    user_id = st.session_state.user.id
+
+    # Ambil profil usaha
+    try:
+        profile = (
+            supabase.table("profiles")
+            .select("*")
+            .eq("id", user_id)
+            .single()
+            .execute()
+        ).data
+
+        owner_name = profile["owner_name"]
+        business_name = profile["business_name"]
+
+    except Exception as e:
+        st.error("Profil usaha belum dapat ditampilkan.")
+        st.caption(str(e))
+        st.stop()
+
+    # MENU NAVIGASI
+    st.sidebar.markdown("## 🌿 SI-PRO IKM")
+    st.sidebar.caption(business_name)
+
+    menu_aktif = st.sidebar.radio(
+        "MENU UTAMA",
+        [
+            "Dashboard",
+            "Manajemen Menu",
+            "Input Data",
+            "Analisis",
+            "Rekomendasi Produksi",
+            "Riwayat",
+            "Profil Usaha"
+        ],
+        key="menu_aktif"
     )
-    st.caption("SI-PRO IKM · Sistem Pendukung Keputusan Produksi")
+
+    st.sidebar.markdown("---")
+
+    if st.sidebar.button("Logout", use_container_width=True):
+        try:
+            supabase.auth.sign_out()
+        finally:
+            st.session_state.user = None
+            st.session_state.page = "beranda"
+            st.session_state.pop("menu_aktif", None)
+            st.rerun()
+
+    # ==========================================
+    # HALAMAN DASHBOARD
+    # ==========================================
+
+    if menu_aktif == "Dashboard":
+
+        st.markdown("""
+        <div class="hero">
+            <div style="font-size:45px;">🌿</div>
+            <h1>Dashboard SI-PRO IKM</h1>
+            <p>Sistem Pendukung Keputusan Produksi</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.title(f"Selamat datang, {owner_name}!")
+        st.write(f"Usaha: **{business_name}**")
+
+        try:
+            menus = (
+                supabase.table("menus")
+                .select("id, menu_name")
+                .eq("user_id", user_id)
+                .eq("is_active", True)
+                .execute()
+            ).data or []
+
+            records = (
+                supabase.table("daily_records")
+                .select("production_qty, sold_qty, leftover_qty")
+                .eq("user_id", user_id)
+                .execute()
+            ).data or []
+
+            total_menu = len(menus)
+            total_produksi = sum(
+                int(r["production_qty"] or 0) for r in records
+            )
+            total_terjual = sum(
+                int(r["sold_qty"] or 0) for r in records
+            )
+            total_sisa = sum(
+                int(r["leftover_qty"] or 0) for r in records
+            )
+
+            st.markdown("### Ringkasan Usaha")
+
+            col1, col2 = st.columns(2)
+            col3, col4 = st.columns(2)
+
+            col1.metric("Total Menu", f"{total_menu} menu")
+            col2.metric("Total Produksi", f"{total_produksi:,} porsi")
+            col3.metric("Total Terjual", f"{total_terjual:,} porsi")
+            col4.metric("Total Sisa", f"{total_sisa:,} porsi")
+
+            st.markdown("---")
+            st.markdown("### Informasi")
+
+            if total_menu == 0:
+                st.info(
+                    "Belum ada menu usaha. Silakan tambahkan menu "
+                    "melalui halaman Manajemen Menu."
+                )
+            elif len(records) == 0:
+                st.info(
+                    "Belum ada catatan penjualan. "
+                    "Silakan isi data melalui halaman Input Data."
+                )
+            else:
+                st.success(
+                    "Data usaha berhasil dimuat. "
+                    "Silakan gunakan menu di sebelah kiri "
+                    "untuk mengelola usaha."
+                )
+
+        except Exception as e:
+            st.error("Data dashboard gagal dimuat.")
+            st.caption(str(e))
+
+   
+    # ==========================================
+    # HALAMAN MANAJEMEN MENU
+    # ==========================================
+
+    elif menu_aktif == "Manajemen Menu":
+
+        st.title("🍽️ Manajemen Menu")
+        st.write("Kelola daftar makanan dan minuman usaha Anda.")
+
+        with st.expander("➕ Tambahkan Menu Baru", expanded=True):
+
+            with st.form("tambah_menu_form"):
+                nama_menu = st.text_input("Nama Menu")
+                harga_menu = st.number_input(
+                    "Harga Jual (Rp)",
+                    min_value=0,
+                    step=1000
+                )
+
+                simpan_menu = st.form_submit_button(
+                    "Simpan Menu",
+                    use_container_width=True
+                )
+
+                if simpan_menu:
+                    if not nama_menu.strip():
+                        st.warning("Nama menu wajib diisi.")
+                    else:
+                        try:
+                            supabase.table("menus").insert({
+                                "user_id": user_id,
+                                "menu_name": nama_menu.strip(),
+                                "selling_price": harga_menu,
+                                "is_active": True
+                            }).execute()
+
+                            st.success("Menu berhasil ditambahkan.")
+                            st.rerun()
+
+                        except Exception as e:
+                            st.error("Gagal menambahkan menu.")
+                            st.caption(str(e))
+
+        st.markdown("---")
+        st.subheader("Daftar Menu")
+
+        try:
+            daftar_menu = (
+                supabase.table("menus")
+                .select("*")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .execute()
+            ).data or []
+
+            if daftar_menu:
+
+                for menu in daftar_menu:
+
+                    with st.container(border=True):
+
+                        col1, col2 = st.columns([3, 1])
+
+                        with col1:
+                            st.markdown(f"**{menu['menu_name']}**")
+                            st.write(
+                                f"Harga: Rp{float(menu['selling_price']):,.0f}"
+                            )
+
+                            if menu["is_active"]:
+                                st.success("Menu Aktif")
+                            else:
+                                st.caption("Menu Diarsipkan")
+
+                        with col2:
+                            if menu["is_active"]:
+                                if st.button(
+                                    "Arsipkan",
+                                    key=f"arsip_{menu['id']}"
+                                ):
+                                    supabase.table("menus").update({
+                                        "is_active": False
+                                    }).eq("id", menu["id"]).eq(
+                                        "user_id", user_id
+                                    ).execute()
+
+                                    st.rerun()
+
+                            else:
+                                if st.button(
+                                    "Aktifkan",
+                                    key=f"aktif_{menu['id']}"
+                                ):
+                                    supabase.table("menus").update({
+                                        "is_active": True
+                                    }).eq("id", menu["id"]).eq(
+                                        "user_id", user_id
+                                    ).execute()
+
+                                    st.rerun()
+
+                        with st.expander("Edit Menu"):
+
+                            with st.form(f"edit_menu_{menu['id']}"):
+
+                                nama_baru = st.text_input(
+                                    "Nama Menu",
+                                    value=menu["menu_name"],
+                                    key=f"nama_{menu['id']}"
+                                )
+
+                                harga_baru = st.number_input(
+                                    "Harga Jual (Rp)",
+                                    min_value=0,
+                                    value=int(float(menu["selling_price"])),
+                                    step=1000,
+                                    key=f"harga_{menu['id']}"
+                                )
+
+                                update_menu = st.form_submit_button(
+                                    "Simpan Perubahan"
+                                )
+
+                                if update_menu:
+                                    if not nama_baru.strip():
+                                        st.warning("Nama menu wajib diisi.")
+                                    else:
+                                        supabase.table("menus").update({
+                                            "menu_name": nama_baru.strip(),
+                                            "selling_price": harga_baru
+                                        }).eq("id", menu["id"]).eq(
+                                            "user_id", user_id
+                                        ).execute()
+
+                                        st.success("Menu berhasil diperbarui.")
+                                        st.rerun()
+
+            else:
+                st.info("Belum ada menu. Silakan tambahkan menu baru.")
+
+        except Exception as e:
+            st.error("Data menu gagal dimuat.")
+            st.caption(str(e))
+
+
+    # ==========================================
+    # HALAMAN INPUT DATA
+    # ==========================================
+   
+    elif menu_aktif == "Input Data":
+
+        st.title("📝 Input Data Produksi dan Penjualan")
+        st.write("Masukkan catatan harian untuk setiap menu.")
+
+        try:
+            menu_aktif_data = (
+                supabase.table("menus")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("is_active", True)
+                .execute()
+            ).data or []
+
+            if not menu_aktif_data:
+                st.warning("Tambahkan menu terlebih dahulu di Manajemen Menu.")
+            else:
+
+                pilihan_menu = {
+                    m["menu_name"]: m for m in menu_aktif_data
+                }
+
+                with st.form("input_data_form"):
+
+                    tanggal = st.date_input("Tanggal Penjualan")
+
+                    nama_pilihan = st.selectbox(
+                        "Pilih Menu",
+                        list(pilihan_menu.keys())
+                    )
+
+                    produksi = st.number_input(
+                        "Jumlah Produksi Baru (porsi)",
+                        min_value=0,
+                        step=1
+                    )
+
+                    harga = st.number_input(
+                        "Harga Jual per Porsi (Rp)",
+                        min_value=0,
+                        value=int(float(pilihan_menu[nama_pilihan]["selling_price"])),
+                        step=1000
+                    )
+
+                    biaya = st.number_input(
+                        "Total Biaya Produksi Baru (Rp)",
+                        min_value=0,
+                        step=1000
+                    )
+
+                    terjual = st.number_input(
+                        "Jumlah Terjual Hari Ini (porsi)",
+                        min_value=0,
+                        step=1
+                    )
+
+                    simpan_data = st.form_submit_button(
+                        "Simpan Data",
+                        use_container_width=True
+                    )
+
+                    if simpan_data:
+
+                        try:
+                            menu_id = pilihan_menu[nama_pilihan]["id"]
+
+                            # Ambil sisa hari sebelumnya
+                            data_sebelumnya = (
+                                supabase.table("daily_records")
+                                .select("leftover_qty")
+                                .eq("user_id", user_id)
+                                .eq("menu_id", menu_id)
+                                .lt("record_date", str(tanggal))
+                                .order("record_date", desc=True)
+                                .limit(1)
+                                .execute()
+                            ).data or []
+
+                            sisa_kemarin = (
+                                int(data_sebelumnya[0]["leftover_qty"])
+                                if data_sebelumnya else 0
+                            )
+
+                            total_stok = produksi + sisa_kemarin
+
+                            if terjual > total_stok:
+                                st.error(
+                                    f"Jumlah terjual melebihi stok tersedia "
+                                    f"({total_stok} porsi)."
+                                )
+
+                            else:
+                                sisa_akhir = total_stok - terjual
+
+                                supabase.table("daily_records").insert({
+                                    "user_id": user_id,
+                                    "menu_id": menu_id,
+                                    "record_date": str(tanggal),
+                                    "production_qty": produksi,
+                                    "sold_qty": terjual,
+                                    "leftover_qty": sisa_akhir,
+                                    "selling_price": harga,
+                                    "production_cost": biaya
+                                }).execute()
+
+                                st.success(
+                                    "Data berhasil disimpan!"
+                                )
+                                st.rerun()
+
+                        except Exception as e:
+                            st.error(
+                                "Data gagal disimpan. "
+                                "Periksa apakah tanggal dan menu "
+                                "tersebut sudah pernah dicatat."
+                            )
+                            st.caption(str(e))
+
+        except Exception as e:
+            st.error("Menu gagal dimuat.")
+            st.caption(str(e))
+
+    # ==========================================
+    # AMBIL DATA RIWAYAT UNTUK ANALISIS
+    # ==========================================
+
+    elif menu_aktif == "Analisis":
+
+        st.title("📊 Analisis Penjualan")
+        st.write("Analisis perkembangan penjualan setiap menu.")
+
+        try:
+            semua_menu = (
+                supabase.table("menus")
+                .select("*")
+                .eq("user_id", user_id)
+                .execute()
+            ).data or []
+
+            semua_data = (
+                supabase.table("daily_records")
+                .select("*")
+                .eq("user_id", user_id)
+                .order("record_date")
+                .execute()
+            ).data or []
+
+            if not semua_menu or not semua_data:
+                st.info(
+                    "Belum tersedia data untuk dianalisis. "
+                    "Tambahkan menu dan input data penjualan terlebih dahulu."
+                )
+
+            else:
+
+                nama_menu_dict = {
+                    m["id"]: m["menu_name"] for m in semua_menu
+                }
+
+                pilihan_analisis = {
+                    m["menu_name"]: m["id"] for m in semua_menu
+                }
+
+                nama_analisis = st.selectbox(
+                    "Pilih Menu untuk Dianalisis",
+                    list(pilihan_analisis.keys())
+                )
+
+                menu_id_analisis = pilihan_analisis[nama_analisis]
+
+                data_menu = [
+                    r for r in semua_data
+                    if r["menu_id"] == menu_id_analisis
+                ]
+
+                if data_menu:
+
+                    df = pd.DataFrame(data_menu)
+                    df["record_date"] = pd.to_datetime(df["record_date"])
+
+                    df = df.sort_values("record_date")
+
+                    total_produksi = df["production_qty"].sum()
+                    total_terjual = df["sold_qty"].sum()
+                    total_sisa = df["leftover_qty"].sum()
+
+                    rata_penjualan = df["sold_qty"].mean()
+
+                    col1, col2, col3 = st.columns(3)
+
+                    col1.metric(
+                        "Total Produksi",
+                        f"{total_produksi:,} porsi"
+                    )
+
+                    col2.metric(
+                        "Total Terjual",
+                        f"{total_terjual:,} porsi"
+                    )
+
+                    col3.metric(
+                        "Rata-rata Terjual",
+                        f"{rata_penjualan:.1f} porsi"
+                    )
+
+                    st.markdown("---")
+                    st.subheader("Grafik Penjualan")
+
+                    grafik = df[
+                        ["record_date", "sold_qty"]
+                    ].copy()
+
+                    grafik = grafik.rename(columns={
+                        "record_date": "Tanggal",
+                        "sold_qty": "Jumlah Terjual"
+                    })
+
+                    grafik = grafik.set_index("Tanggal")
+
+                    st.line_chart(grafik)
+
+                    st.subheader("Informasi Penjualan")
+
+                    st.write(
+                        f"Penjualan tertinggi: "
+                        f"**{df['sold_qty'].max():,} porsi**"
+                    )
+
+                    st.write(
+                        f"Penjualan terendah: "
+                        f"**{df['sold_qty'].min():,} porsi**"
+                    )
+
+                    st.write(
+                        f"Total sisa produk: **{total_sisa:,} porsi**"
+                    )
+
+                    st.write(
+                        f"Jumlah catatan: **{len(df)} hari pencatatan**"
+                    )
+
+                    st.subheader("Tabel Data Penjualan")
+
+                    tabel = df[[
+                        "record_date",
+                        "production_qty",
+                        "sold_qty",
+                        "leftover_qty"
+                    ]].copy()
+
+                    tabel.columns = [
+                        "Tanggal",
+                        "Produksi",
+                        "Terjual",
+                        "Sisa"
+                    ]
+
+                    st.dataframe(
+                        tabel,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                else:
+                    st.info("Belum ada catatan untuk menu ini.")
+
+        except Exception as e:
+            st.error("Analisis gagal dimuat.")
+            st.caption(str(e))
+
+    # ==========================================
+    # HALAMAN REKOMENDASI PRODUKSI
+    # ==========================================
+ 
+    elif menu_aktif == "Rekomendasi Produksi":
+
+        st.title("💡 Rekomendasi Produksi")
+        st.write(
+            "Rekomendasi dihitung menggunakan Simple Moving Average "
+            "dari maksimal 7 catatan penjualan terakhir."
+        )
+
+        try:
+            semua_menu = (
+                supabase.table("menus")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("is_active", True)
+                .execute()
+            ).data or []
+
+            if not semua_menu:
+                st.info("Tambahkan menu aktif terlebih dahulu.")
+
+            else:
+
+                pilihan_rekomendasi = {
+                    m["menu_name"]: m["id"] for m in semua_menu
+                }
+
+                nama_rekomendasi = st.selectbox(
+                    "Pilih Menu",
+                    list(pilihan_rekomendasi.keys())
+                )
+
+                menu_id_rekomendasi = pilihan_rekomendasi[
+                    nama_rekomendasi
+                ]
+
+                data_rekomendasi = (
+                    supabase.table("daily_records")
+                    .select("*")
+                    .eq("user_id", user_id)
+                    .eq("menu_id", menu_id_rekomendasi)
+                    .order("record_date", desc=True)
+                    .limit(7)
+                    .execute()
+                ).data or []
+
+                if data_rekomendasi:
+
+                    df_rekomendasi = pd.DataFrame(data_rekomendasi)
+
+                    df_rekomendasi["sold_qty"] = pd.to_numeric(
+                        df_rekomendasi["sold_qty"]
+                    )
+
+                    rata_ma = df_rekomendasi["sold_qty"].mean()
+
+                    ramalan = math.ceil(rata_ma)
+
+                    # Ambil sisa stok dari catatan terakhir
+                    data_terakhir = (
+                        supabase.table("daily_records")
+                        .select("leftover_qty, record_date")
+                        .eq("user_id", user_id)
+                        .eq("menu_id", menu_id_rekomendasi)
+                        .order("record_date", desc=True)
+                        .limit(1)
+                        .execute()
+                    ).data or []
+
+                    stok_sisa = (
+                        int(data_terakhir[0]["leftover_qty"])
+                        if data_terakhir else 0
+                    )
+
+                    rekomendasi = max(0, ramalan - stok_sisa)
+
+                    st.markdown("---")
+                    st.subheader("Hasil Rekomendasi")
+
+                    st.metric(
+                        "Ramalan Penjualan (MA)",
+                        f"{ramalan:,} porsi"
+                    )
+
+                    st.metric(
+                        "Stok Sisa Terakhir",
+                        f"{stok_sisa:,} porsi"
+                    )
+
+                    st.metric(
+                        "Rekomendasi Produksi Baru",
+                        f"{rekomendasi:,} porsi"
+                    )
+
+                    st.info(
+                        f"Untuk menu **{nama_rekomendasi}**, "
+                        f"estimasi penjualan adalah **{ramalan} porsi**. "
+                        f"Setelah dikurangi stok sisa {stok_sisa} porsi, "
+                        f"produksi baru yang disarankan adalah "
+                        f"**{rekomendasi} porsi**."
+                    )
+
+                    st.subheader("Data Penjualan untuk MA")
+
+                    tabel_ma = df_rekomendasi[[
+                        "record_date",
+                        "sold_qty"
+                    ]].copy()
+
+                    tabel_ma["record_date"] = pd.to_datetime(
+                        tabel_ma["record_date"]
+                    ).dt.strftime("%d-%m-%Y")
+
+                    tabel_ma = tabel_ma.sort_values(
+                        "record_date",
+                        ascending=False
+                    )
+
+                    tabel_ma.columns = [
+                        "Tanggal",
+                        "Jumlah Terjual"
+                    ]
+
+                    st.dataframe(
+                        tabel_ma,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    st.caption(
+                        "Metode yang digunakan adalah Simple Moving Average "
+                        "(SMA), yaitu rata-rata penjualan maksimal 7 catatan "
+                        "terakhir. Stok sisa dikurangkan dari ramalan untuk "
+                        "menentukan jumlah produksi baru."
+                    )
+
+                else:
+                    st.warning(
+                        "Belum ada data penjualan untuk menu ini. "
+                        "Input data terlebih dahulu agar rekomendasi "
+                        "dapat dihitung."
+                    )
+
+        except Exception as e:
+            st.error("Rekomendasi gagal dihitung.")
+            st.caption(str(e))
+
+    # ==========================================
+    # HALAMAN RIWAYAT
+    # ==========================================
+
+    elif menu_aktif == "Riwayat":
+
+        st.title("📚 Riwayat Produksi dan Penjualan")
+        st.write("Lihat, ubah, dan hapus catatan harian usaha.")
+
+        try:
+            semua_menu = (
+                supabase.table("menus")
+                .select("*")
+                .eq("user_id", user_id)
+                .execute()
+            ).data or []
+
+            semua_data = (
+                supabase.table("daily_records")
+                .select("*")
+                .eq("user_id", user_id)
+                .order("record_date", desc=True)
+                .execute()
+            ).data or []
+
+            nama_menu_dict = {
+                m["id"]: m["menu_name"] for m in semua_menu
+            }
+
+            if semua_data:
+
+                df_riwayat = pd.DataFrame(semua_data)
+
+                df_riwayat["Nama Menu"] = df_riwayat[
+                    "menu_id"
+                ].map(nama_menu_dict)
+
+                tabel_riwayat = df_riwayat[[
+                    "record_date",
+                    "Nama Menu",
+                    "production_qty",
+                    "sold_qty",
+                    "leftover_qty",
+                    "selling_price",
+                    "production_cost"
+                ]].copy()
+
+                tabel_riwayat.columns = [
+                    "Tanggal",
+                    "Menu",
+                    "Produksi",
+                    "Terjual",
+                    "Sisa",
+                    "Harga Jual",
+                    "Biaya Produksi"
+                ]
+
+                st.dataframe(
+                    tabel_riwayat,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.markdown("---")
+                st.subheader("Edit atau Hapus Data")
+
+                pilihan_record = {
+                    (
+                        f"{r['record_date']} | "
+                        f"{nama_menu_dict.get(r['menu_id'], 'Menu')}"
+                    ): r
+                    for r in semua_data
+                }
+
+                record_label = st.selectbox(
+                    "Pilih Catatan",
+                    list(pilihan_record.keys())
+                )
+
+                record = pilihan_record[record_label]
+
+                with st.form("edit_record_form"):
+
+                    tanggal_baru = st.date_input(
+                        "Tanggal",
+                        value=pd.to_datetime(
+                            record["record_date"]
+                        ).date()
+                    )
+
+                    produksi_baru = st.number_input(
+                        "Jumlah Produksi",
+                        min_value=0,
+                        value=int(record["production_qty"]),
+                        step=1
+                    )
+
+                    terjual_baru = st.number_input(
+                        "Jumlah Terjual",
+                        min_value=0,
+                        value=int(record["sold_qty"]),
+                        step=1
+                    )
+
+                    sisa_baru = st.number_input(
+                        "Jumlah Sisa",
+                        min_value=0,
+                        value=int(record["leftover_qty"]),
+                        step=1
+                    )
+
+                    harga_baru = st.number_input(
+                        "Harga Jual (Rp)",
+                        min_value=0,
+                        value=int(float(record["selling_price"])),
+                        step=1000
+                    )
+
+                    biaya_baru = st.number_input(
+                        "Biaya Produksi (Rp)",
+                        min_value=0,
+                        value=int(float(record["production_cost"])),
+                        step=1000
+                    )
+
+                    simpan_perubahan = st.form_submit_button(
+                        "Simpan Perubahan",
+                        use_container_width=True
+                    )
+
+                    if simpan_perubahan:
+
+                        if terjual_baru > produksi_baru:
+                            st.error(
+                                "Jumlah terjual tidak boleh melebihi produksi."
+                            )
+
+                        elif sisa_baru > produksi_baru:
+                            st.error(
+                                "Jumlah sisa tidak boleh melebihi produksi."
+                            )
+
+                        elif terjual_baru + sisa_baru > produksi_baru:
+                            st.error(
+                                "Jumlah terjual dan sisa tidak boleh "
+                                "melebihi produksi."
+                            )
+
+                        else:
+                            try:
+                                supabase.table("daily_records").update({
+                                    "record_date": str(tanggal_baru),
+                                    "production_qty": produksi_baru,
+                                    "sold_qty": terjual_baru,
+                                    "leftover_qty": sisa_baru,
+                                    "selling_price": harga_baru,
+                                    "production_cost": biaya_baru
+                                }).eq("id", record["id"]).eq(
+                                    "user_id", user_id
+                                ).execute()
+
+                                st.success("Data berhasil diperbarui.")
+                                st.rerun()
+
+                            except Exception as e:
+                                st.error(
+                                    "Perubahan gagal disimpan. "
+                                    "Mungkin sudah ada catatan pada "
+                                    "tanggal dan menu tersebut."
+                                )
+                                st.caption(str(e))
+
+                if st.button(
+                    "🗑️ Hapus Catatan Ini",
+                    type="secondary",
+                    use_container_width=True
+                ):
+
+                    try:
+                        supabase.table("daily_records").delete().eq(
+                            "id", record["id"]
+                        ).eq("user_id", user_id).execute()
+
+                        st.success("Catatan berhasil dihapus.")
+                        st.rerun()
+
+                    except Exception as e:
+                        st.error("Catatan gagal dihapus.")
+                        st.caption(str(e))
+
+            else:
+                st.info("Belum ada riwayat produksi dan penjualan.")
+
+        except Exception as e:
+            st.error("Riwayat gagal dimuat.")
+            st.caption(str(e))
+
+
+    # ==========================================
+    # HALAMAN PROFIL USAHA
+    # ==========================================
+
+    elif menu_aktif == "Profil Usaha":
+
+        st.title("🏪 Profil Usaha")
+        st.write("Kelola informasi pemilik dan identitas usaha.")
+
+        with st.form("profil_usaha_form"):
+
+            nama_pemilik_baru = st.text_input(
+                "Nama Pemilik Usaha",
+                value=owner_name
+            )
+
+            nama_usaha_baru = st.text_input(
+                "Nama Usaha",
+                value=business_name
+            )
+
+            simpan_profil = st.form_submit_button(
+                "Simpan Perubahan",
+                use_container_width=True
+            )
+
+            if simpan_profil:
+
+                if not nama_pemilik_baru.strip():
+                    st.warning("Nama pemilik wajib diisi.")
+
+                elif not nama_usaha_baru.strip():
+                    st.warning("Nama usaha wajib diisi.")
+
+                else:
+                    try:
+                        supabase.table("profiles").update({
+                            "owner_name": nama_pemilik_baru.strip(),
+                            "business_name": nama_usaha_baru.strip()
+                        }).eq("id", user_id).execute()
+
+                        st.success("Profil usaha berhasil diperbarui.")
+                        st.rerun()
+
+                    except Exception as e:
+                        st.error("Profil gagal diperbarui.")
+                        st.caption(str(e))
+
+# ==========================================
+# FOOTER
+# ==========================================
+
+st.markdown("---")
+st.markdown(
+    "<center style='color:#718071;'>"
+    "SI-PRO IKM · Sistem Pendukung Keputusan Produksi"
+    "</center>",
+    unsafe_allow_html=True
+)
